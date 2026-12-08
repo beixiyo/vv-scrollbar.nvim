@@ -135,54 +135,55 @@ end
 
 ---仅检查目标行所在折叠，不遍历全文、不展开折叠
 local function visible_line(win, line)
-  local closed = api.nvim_win_call(win, function() return fn.foldclosed(line) end)
+  local closed = api.nvim_get_current_win() == win
+      and fn.foldclosed(line)
+    or api.nvim_win_call(win, function() return fn.foldclosed(line) end)
   return closed >= 1 and closed or line
 end
 
----源码行 → 滚动条行区间的投影，按显示行（折行、折叠之后）计算，与 thumb 和点击定位用同一套坐标
+---@param display_height integer
+---@param height integer
+---@param row integer 0-based 滚动条行
+---@return integer 该滚动条行覆盖的最大 1-based 显示行
+local function max_display_line_for_row(display_height, height, row)
+  if display_height <= 1
+    or height <= 1
+    or row >= height - 1
+  then
+    return display_height
+  end
+
+  local line = math.floor((row + 0.5) * (display_height - 1) / (height - 1) + 1)
+  line = projection.clamp(line, 1, display_height)
+
+  while line < display_height and projection.line_to_row(line + 1, display_height, height) <= row do
+    line = line + 1
+  end
+
+  while line > 0 and projection.line_to_row(line, display_height, height) > row do
+    line = line - 1
+  end
+
+  return line
+end
+
+---源码行 → 滚动条行区间的投影，按显示行（折行、折叠、diff 填充之后）计算，与 thumb 和点击定位用同一套坐标
 ---
 ---源码行号直接等比投影只在「一行源码占一行屏幕」时成立；开了 wrap 后长行占多个显示行，
 ---标记会偏离 thumb，相邻改动行之间也会留出空隙
 ---
----显示行起点按需累加：从最近一个已算过的行往后量，一次渲染内不重复量同一段
+---按滚动条行边界分段单趟扫描（最多 O(height) 次 nvim_win_text_height，折叠查询合入单次
+---nvim_win_call），再二分查表返回区间；避免大批量 git 标记按哈希乱序逐行量高与反复切窗
 ---@param win integer
 ---@param viewport table 非 lightweight 的 viewport
 ---@return fun(line: integer): integer, integer first_row, last_row（0-based，含两端）
 function M.display_projection(win, viewport)
   local display_height, height = viewport.display_height, viewport.height
   local line_count = viewport.line_count
-  local anchor_lines, anchor_starts = { 1 }, { 0 }
   local has_folds = vim.wo[win].foldenable
 
-  ---@param line integer
-  ---@return integer 该行首个显示行（0-based）
-  local function start_of(line)
-    local low, high = 1, #anchor_lines
-    while low < high do
-      local mid = math.floor((low + high + 1) / 2)
-      if anchor_lines[mid] <= line then low = mid else high = mid - 1 end
-    end
-    if anchor_lines[low] == line then return anchor_starts[low] end
-
-    local start = anchor_starts[low] + api.nvim_win_text_height(win, {
-      start_row = anchor_lines[low] - 1,
-      end_row = line - 2,
-    }).all
-    table.insert(anchor_lines, low + 1, line)
-    table.insert(anchor_starts, low + 1, start)
-    return start
-  end
-
-  return function(line)
-    line = projection.clamp(line, 1, line_count)
-    if has_folds then line = visible_line(win, line) end
-
-    local start = start_of(line)
-    local rows = math.max(api.nvim_win_text_height(win, {
-      start_row = line - 1,
-      end_row = line - 1,
-    }).all, 1)
-
+  local seg_max, seg_first, seg_last
+  local function span_to_rows(start, rows)
     local first = projection.line_to_row(start + 1, display_height, height)
     local last = projection.line_to_row(start + rows, display_height, height)
     -- 显示行少于滚动条高度时投影会被拉伸，填到下一行起点之前，相邻行的标记才连续
@@ -190,6 +191,124 @@ function M.display_projection(win, viewport)
       last = math.max(last, projection.line_to_row(start + rows + 1, display_height, height) - 1)
     end
     return first, math.max(first, last)
+  end
+
+  local function push_segment(max_line, first, last)
+    local n = #seg_max
+    if n > 0 and seg_first[n] == first and seg_last[n] == last then
+      seg_max[n] = max_line
+    else
+      seg_max[n + 1] = max_line
+      seg_first[n + 1] = first
+      seg_last[n + 1] = last
+    end
+  end
+
+  local function build_segments()
+    seg_max, seg_first, seg_last = {}, {}, {}
+
+    local function fold_end_0(row0)
+      if not has_folds then return row0 end
+      local closed_end = fn.foldclosedend(row0 + 1)
+      return closed_end > 0 and (closed_end - 1) or row0
+    end
+
+    local function push_lines(from_row, to_row, disp_start)
+      local cursor_disp = disp_start
+      local row0 = from_row
+      while row0 <= to_row do
+        local measured = api.nvim_win_text_height(win, { start_row = row0, end_row = row0 })
+        local end0 = math.max(fold_end_0(row0), row0)
+        local first, last = span_to_rows(cursor_disp, math.max(measured.all, 1))
+        push_segment(end0 + 1, first, last)
+        cursor_disp = cursor_disp + measured.all
+        row0 = end0 + 1
+      end
+      return cursor_disp
+    end
+
+    local sr = 0
+    local cur_disp = 0
+    local row = 0
+    while sr < line_count do
+      local disp_limit = max_display_line_for_row(display_height, height, row)
+      if disp_limit <= cur_disp and row < height - 1 then
+        row = row + 1
+      elseif display_height <= height then
+        local measured = api.nvim_win_text_height(win, { start_row = sr, end_row = sr })
+        local end0 = math.max(fold_end_0(sr), sr)
+        local first, last = span_to_rows(cur_disp, math.max(measured.all, 1))
+        push_segment(end0 + 1, first, last)
+        cur_disp = cur_disp + measured.all
+        sr = end0 + 1
+        while row < height - 1 and max_display_line_for_row(display_height, height, row) <= cur_disp do
+          row = row + 1
+        end
+      else
+        local budget = math.max(disp_limit - cur_disp, 1)
+        local measured = api.nvim_win_text_height(win, { start_row = sr, max_height = budget })
+        local raw_end = math.max(measured.end_row, sr)
+        local end0 = math.max(fold_end_0(raw_end), raw_end)
+        local next_disp = cur_disp + measured.all
+
+        if next_disp <= disp_limit then
+          local first, last = span_to_rows(cur_disp, math.max(measured.all, 1))
+          if first == last then
+            push_segment(end0 + 1, first, last)
+            cur_disp = next_disp
+          else
+            cur_disp = push_lines(sr, end0, cur_disp)
+          end
+        else
+          -- 末行（长折行 / 带 diff filler 的行）跨过当前滚动条行上界：先归档前面整段，再单独定位末行
+          local tail = api.nvim_win_text_height(win, { start_row = raw_end, end_row = raw_end })
+          local tail_start = next_disp - tail.all
+          if raw_end > sr then
+            local prefix_first = projection.line_to_row(cur_disp + 1, display_height, height)
+            local prefix_last = projection.line_to_row(
+              math.max(tail_start, cur_disp + 1),
+              display_height,
+              height
+            )
+            if prefix_first == prefix_last then
+              push_segment(raw_end, prefix_first, prefix_last)
+            else
+              push_lines(sr, raw_end - 1, cur_disp)
+            end
+          end
+
+          local tail_first, tail_last = span_to_rows(tail_start, math.max(tail.all, 1))
+          push_segment(end0 + 1, tail_first, tail_last)
+          cur_disp = next_disp
+        end
+
+        sr = end0 + 1
+        while row < height - 1 and max_display_line_for_row(display_height, height, row) <= cur_disp do
+          row = row + 1
+        end
+      end
+    end
+  end
+
+  local function ensure_built()
+    if seg_max then return end
+    if has_folds and api.nvim_get_current_win() ~= win then
+      api.nvim_win_call(win, build_segments)
+    else
+      build_segments()
+    end
+  end
+
+  return function(line)
+    ensure_built()
+    if #seg_max == 0 then return 0, 0 end
+    line = projection.clamp(line, 1, line_count)
+    local low, high = 1, #seg_max
+    while low < high do
+      local mid = math.floor((low + high) / 2)
+      if seg_max[mid] < line then low = mid + 1 else high = mid end
+    end
+    return seg_first[low], seg_last[low]
   end
 end
 

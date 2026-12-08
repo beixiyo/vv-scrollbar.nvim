@@ -302,4 +302,82 @@ T['折行窗口中 Git 标记按显示行投影并铺满续行'] = function()
   end)
 end
 
+T['非当前窗折行闭合折叠下的批量投影只切窗一次且结果一致'] = function()
+  child.lua_func(function()
+    local api = vim.api
+    local geometry = require('vv-scrollbar.core.geometry')
+    local projection = require('vv-scrollbar.core.projection')
+
+    vim.o.columns, vim.o.lines = 120, 40
+    local target_win = api.nvim_get_current_win()
+    local buf = api.nvim_get_current_buf()
+    local lines = {}
+    for i = 1, 300 do
+      lines[i] = (i % 9 == 0 and string.rep('x', 160) or 'line ') .. i
+    end
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+
+    vim.wo[target_win].wrap = true
+    vim.wo[target_win].foldmethod = 'manual'
+    vim.wo[target_win].foldenable = true
+    vim.cmd('80,180fold')
+
+    -- 焦点移到另一个窗口，模拟 vv-git 面板或左栏聚焦时刷新右栏滚动条
+    vim.cmd('vsplit')
+    vim.cmd('enew')
+    assert(api.nvim_get_current_win() ~= target_win)
+
+    local display_height = api.nvim_win_text_height(target_win, {}).all
+    local height = 24
+    local viewport = {
+      buf = buf,
+      line_count = #lines,
+      height = height,
+      display_height = display_height,
+      lightweight = false,
+    }
+
+    local win_calls = 0
+    local orig_win_call = api.nvim_win_call
+    api.nvim_win_call = function(...)
+      win_calls = win_calls + 1
+      return orig_win_call(...)
+    end
+
+    local ok, err = pcall(function()
+      local project = geometry.display_projection(target_win, viewport)
+      local fold_first, fold_last = project(80)
+      -- 折叠区间内任意源码行都应投影到折叠首行所在区间
+      for line = 81, 180 do
+        local f, l = project(line)
+        assert(
+          f == fold_first and l == fold_last,
+          ('折叠内行 %d 投影漂移: 期望 %d..%d 实际 %d..%d'):format(line, fold_first, fold_last, f, l)
+        )
+      end
+
+      -- 首行、末行与折行边界均应准确
+      local f1, _ = project(1)
+      local _, flast = project(#lines)
+      assert(f1 == 0 and flast == height - 1, ('首末行投影越界: %d..%d'):format(f1, flast))
+
+      -- 抽查折叠后的一条长折行，与直接 nvim_win_text_height 参考值一致
+      local probe_line = 207
+      local start_disp = api.nvim_win_text_height(target_win, { end_row = probe_line - 2 }).all
+      local line_rows = api.nvim_win_text_height(target_win, { start_row = probe_line - 1, end_row = probe_line - 1 }).all
+      local exp_first = projection.line_to_row(start_disp + 1, display_height, height)
+      local exp_last = projection.line_to_row(start_disp + line_rows, display_height, height)
+      local pf, pl = project(probe_line)
+      assert(
+        pf == exp_first and pl == exp_last,
+        ('长折行投影不匹配: 期望 %d..%d 实际 %d..%d'):format(exp_first, exp_last, pf, pl)
+      )
+    end)
+
+    api.nvim_win_call = orig_win_call
+    assert(ok, err)
+    assert(win_calls <= 1, '300 行查询应最多切窗一次，实际 ' .. win_calls)
+  end)
+end
+
 return T
