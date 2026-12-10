@@ -70,6 +70,27 @@ function M.close(parent)
   if state.enabled and win and api.nvim_win_is_valid(win) then retry_refresh() end
 end
 
+---QuitPre：当前窗口即将因 `:q` / `:wq` / `:qall` 关闭时先拆掉它的滚动条。
+---滚动条是真实的 split 窗口，此时不拆，父窗口关闭后它就成了最后一个窗口：
+---window.close 关不掉它，只能把父窗口的 buffer 换回来，`:q` 于是永远退不出去。
+---`:h QuitPre` 正是用于这种「当前窗口是最后一个普通窗口时关掉非必要窗口」的场景。
+function M.prepare_quit()
+  if not state.enabled or state.layout_suspend_depth > 0 then return end
+
+  -- 焦点落在滚动条窗口上时交给原生 :q 关它，不要在这里动窗口
+  local parent = api.nvim_get_current_win()
+  local bar = state.bars[parent]
+  if not bar then return end
+
+  state.bars[parent] = nil
+  window.close(bar)
+  map_view.clear_window(parent)
+
+  -- QuitPre 里关窗口不会触发 WinClosed；退出被取消（如 E37）时补一轮把滚动条建回来。
+  -- 退出成功时进程已结束，这个回调不会执行
+  retry_refresh()
+end
+
 ---@param parent integer
 local function render(parent)
   local viewport = geometry.viewport(parent)

@@ -3,6 +3,7 @@ local api = vim.api
 local state = require('vv-scrollbar.core.state')
 local conflicts = require('vv-scrollbar.features.conflicts')
 local git = require('vv-scrollbar.features.git')
+local view = require('vv-scrollbar.core.view')
 local window = require('vv-scrollbar.ui.window')
 
 local M = {}
@@ -98,6 +99,14 @@ function M.attach(schedule_refresh, refresh_visible_git, refresh_layout, refresh
   }, {
     group = state.augroup,
     callback = schedule_layout_refresh,
+  })
+
+  -- 用户退出窗口（:q / :wq / :qall）前先拆掉该窗口的滚动条：
+  -- 否则父窗口关闭后滚动条窗口会成为最后一个窗口，退出流程无法关掉它，
+  -- 清理时还会把父窗口的 buffer 换回来，`:q` 永远无法完成
+  api.nvim_create_autocmd('QuitPre', {
+    group = state.augroup,
+    callback = function() view.prepare_quit() end,
   })
 
   api.nvim_create_autocmd({ 'BufReadPost', 'BufWritePost', 'BufWinEnter' }, {
